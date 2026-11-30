@@ -1,123 +1,123 @@
-# 천수방정식 8스텝을 한 번에 예측하는 보존형 신경망
+# A conservative neural network for eight-step shallow-water prediction
 
-256셀의 현재 수심 (h)와 단위 폭당 유량 (hu)로부터 8스텝 뒤 두 변수의 유동장 전체를 예측한다. 채택한 블록에서는 리만 문제를 풀지 않는다. 거절하면 원래 입력에서 Godunov 8스텝을 실행한다. 검증·재계산을 포함한 단일 코어 시간은 통상적인 Godunov 8스텝보다 짧았다. 해석해·고해상도 기준해에 대한 두 변수의 오차까지 맞춘 비교에서는 고전 근사 솔버가 앞섰다.
+Given the current water depth (*h*) and discharge per unit width (*hu*) in 256 cells, the network predicts both fields eight time steps ahead. When the guard accepts a prediction, the solver advances the entire block without a Riemann solve. When the guard rejects it, the solver restarts from the block's input and takes eight Godunov steps. On one CPU core, this approach took less time than eight standard Godunov steps, including the cost of the guard and any recomputation. When the comparison also required matching accuracy in both variables against analytical or fine-grid references, classical approximate solvers were faster.
 
-## 선행연구에서 가져온 설계
+## Design choices from prior work
 
-- Keppler 등은 2차원 댐 붕괴에서 초기 유동장으로 여러 시각의 해를 학습했고 급격한 파면이 매끄러워지는 현상을 보고했다. 여기서는 고정된 1차원 격자를 사용하고 수심·유량과 충격파 위치를 각각 평가했다. [Water Resources Research](https://doi.org/10.1029/2025WR042156)
-- Chen·Gelb·Lee는 1차원 천수방정식을 포함한 쌍곡형 보존법칙에서 인접 셀이 공유하는 flux를 학습했다. 여기서는 한 블록의 **시간평균 flux**를 추정해서 각 셀의 양 끝 flux 차이로 끝상태를 계산한다. [Designing Neural Networks for Hyperbolic Conservation Laws](https://arxiv.org/abs/2211.14375)
-- Brandstetter·Worrall·Welling은 여러 미래 시각을 한 호출에서 출력하는 temporal bundling을 연구했다. 여기서는 목표를 **8번째 끝상태 하나**로 좁혔다. 이 실험의 연구 질문은 호출을 생략한 시간, 검증 비용, 허용오차를 넘긴 채택 수의 관계다. [ICLR 2022](https://openreview.net/forum?id=vSix3HPYKSU)
+- Keppler et al. trained a model to predict two-dimensional dam-break flows at several times from the initial field. They observed that the model smoothed sharp wavefronts. Here, the grid is fixed and one-dimensional, and the evaluation measures errors in depth, discharge, and shock position separately. [Water Resources Research](https://doi.org/10.1029/2025WR042156)
+- Chen, Gelb, and Lee learned a flux shared by adjacent cells for hyperbolic conservation laws, including the one-dimensional shallow-water equations. Here, the network estimates the **time-averaged flux over a block**. The difference between the fluxes at a cell's two faces determines its final state. [Designing Neural Networks for Hyperbolic Conservation Laws](https://arxiv.org/abs/2211.14375)
+- Brandstetter, Worrall, and Welling studied temporal bundling, which predicts several future states in one call. Here, the network predicts **one endpoint, after eight steps**. The experiment measures the time saved by skipping solver calls, the cost of checking predictions, and how often the guard accepts a prediction that exceeds the error tolerance. [ICLR 2022](https://openreview.net/forum?id=vSix3HPYKSU)
 
-## 모델과 기준 데이터
+## Model and reference data
 
-실험 범위는 길이 1 m, 평평한 바닥, 양의 수심, 열린 양 끝 경계, 중력 9.81 m/s²이다. 고정된 기준 스텝의 Δt/Δx는 0.07 s/m로 한 블록의 물리 시간은 0.0021875 s이다. 신경망은 각 경계의 수심·유속과 상태 차이에서 얻은 여섯 특징을 여덟 ReLU 유닛으로 변환한다. 공간 합성곱은 인접한 15개 경계의 정보를 모아 flux를 예측한다. 596개 학습 파라미터는 모든 위치에서 공유한다. 인접한 두 셀이 같은 flux를 사용하므로 내부 경계를 통과한 질량과 운동량은 서로 상쇄된다. 양 끝의 flux는 경계 셀의 물리 flux로 둔다. [학습](../../shallow_water/macro8_model.py) · [C 추론](../../shallow_water/macro8_predict.c)
+The domain is 1 m long, with a flat bed, positive water depth, open boundaries at both ends, and gravity of 9.81 m/s². The fixed reference step uses Δt/Δx = 0.07 s/m, so one block spans 0.0021875 s. At each cell face, eight ReLU units encode six features derived from the depths and velocities on either side and the differences between the states. A spatial convolution combines information from 15 neighboring faces to predict the flux. All positions share the same 596 learned parameters. Adjacent cells use the same flux at their common face, so mass and momentum transferred through an interior face cancel in the sum over cells. At each end of the domain, the solver uses the physical flux of the boundary cell. [Training code](../../shallow_water/macro8_model.py) · [C inference kernel](../../shallow_water/macro8_predict.c)
 
-입력 유형은 부드러운 파동, 위치와 방향이 다른 댐 붕괴, 서로 접근하는 파동, 고전 솔버로 이미 진화시킨 유동장이다. 학습 256개, 추가 학습 후보 256개, 개발 96개, 검증기 임계값 보정 256개는 서로 독립적으로 생성했다. 초기 모델에 같은 학습량을 추가한 두 대조 모델을 만들었다. 하나는 무작위 64개 궤적을 쓰고, 다른 하나는 후보 중 상대오차가 큰 32개를 먼저 고른 후 나머지 32개를 무작위로 뽑았다. 후보 256개 모두 최초의 평균오차 허용 기준을 만족했다. 따라서 이 첫 비교가 측정하는 것은 **실패가 없어도 큰 오차를 우선해 학습하는 효과**다. 일반 평가 128개와 수심 차·유속·파동의 공간 주파수 범위를 변경한 평가 128개를 따로 생성했다. [데이터 생성](../../shallow_water/macro8_data.py) · [모델별 학습 기록](training.json)
+The input families include smooth waves, dam breaks with varying locations and orientations, approaching waves, and fields already advanced by a classical solver. Independent sets contain 256 training cases, 256 candidates for additional training, 96 development cases, and 256 cases for calibrating the guard threshold. Starting from the initial model, two variants received the same amount of additional training. One used 64 randomly sampled trajectories. The other used the 32 candidates with the largest relative errors and 32 more sampled at random. All 256 candidates already met the original mean-error tolerances. This first comparison therefore measures **the effect of prioritizing large errors even when all candidates pass**. Two additional evaluation sets each contain 128 cases. One follows the training distribution. The other changes the ranges of depth contrast, velocity, and spatial wave frequency. [Data generation](../../shallow_water/macro8_data.py) · [Training records by model](training.json)
 
-## 검증기가 확인하는 것
+## What the guard checks
 
-1. 출력이 유한하고 모든 수심이 양수인지 확인한다.
-2. 양 끝의 유입·유출량을 반영하여 전체 질량과 운동량의 수지를 검사한다. 입력 양 끝에 일정한 셀이 각각 여덟 개 이상 있어야 경계 flux의 시간 이력을 알 수 있으므로, 이 조건을 충족하지 못하면 Godunov로 돌아간다.
-3. 두 셀 간격의 작은 구간마다 블록 시작·종료 시점으로부터 근사한 flux와 실제 예측 변화의 차이를 구한다. 보정 데이터에서 이 점수가 낮을 때 실제 끝상태 오차도 작았던 범위까지 채택한다.
+1. Check that all outputs are finite and all predicted depths are positive.
+2. Check the total mass and momentum balances, including inflow and outflow at the two ends. Computing the boundary-flux history requires a constant state across at least eight cells at each end of the input. If this condition fails, use Godunov.
+3. On short intervals spanning two cells, compare the predicted change with the change implied by fluxes approximated from the start and end of the block. Accept scores up to a threshold chosen on the calibration set, where low scores were associated with small endpoint errors.
 
-기본 허용 기준은 **개별 유동장에서 256셀 평균 절대오차가 수심 0.01 m, 유량 0.04 m²/s 이하**인 것이다. 비교 대상은 같은 입력으로 계산한 같은 격자의 Godunov 8스텝이다. 이 검증은 경험적이다. 양의 수심과 보존을 만족하며 국소 잔차가 거의 0인 인공 예측도 수심 평균오차 0.0208 m를 낼 수 있음을 테스트로 확인했다. 기존 경계 중간 수심 실험의 수학적 보장은 그 경계 문제에만 적용된다. [C 검증·fallback](../../shallow_water/macro8_guard.c) · [보정값](guard.json) · [반례 테스트](../../tests/shallow_water/test_macro8_guard.py)
+The default tolerances require **mean absolute errors (MAEs) across the 256 cells of each field to be at most 0.01 m for depth and 0.04 m²/s for discharge**. The reference is eight Godunov steps from the same input on the same grid. The guard is empirical. A test constructs a positive, conservative prediction with a near-zero local residual and a depth MAE of 0.0208 m. The mathematical guarantee from the earlier interface-depth experiment applies only to that interface problem. [C guard and fallback](../../shallow_water/macro8_guard.c) · [Calibration results](guard.json) · [Counterexample test](../../tests/shallow_water/test_macro8_guard.py)
 
-## 한 블록의 정확도와 속도
+## Accuracy and runtime for one block
 
-AMD EPYC 9V74의 한 코어, FP64, 최적화한 C 커널로 측정했다. 각 수치는 128개 유동장을 순차 처리한 시간을 개수로 나눈 값의 13회 중앙값이다. 모델 호출, 검증, 할당, 거절 후 8스텝 재계산이 해당 방법의 시간에 들어간다. 엄격한 중간 수심 검사를 쓰는 Godunov와 보통의 Newton 종료 기준을 쓰는 Godunov를 모두 측정했다. 시간 스텝을 CFL에 맞게 더 크게 잡는 고전 방법도 동일한 물리 시각에서 비교했다.
+The benchmark ran optimized FP64 C kernels on one AMD EPYC 9V74 core. Each timing is the median of 13 measurements. Each measurement processes 128 fields sequentially and divides the total elapsed time by 128. The timings include model calls, guard checks, memory allocation, and eight-step recomputation after rejection where applicable. The comparison includes Godunov with a strict check on the intermediate water depth, Godunov with a standard Newton stopping criterion, and classical methods that take larger CFL-limited steps to the same physical time.
 
-| 한 유동장당 시간 또는 건수 | 일반 입력 | 분포를 바꾼 입력 |
+| Runtime per field or case count | In-distribution | Shifted |
 | --- | ---: | ---: |
-| 보통의 Newton을 쓰는 Godunov 8스텝 | 40.69 µs | 43.97 µs |
-| 큰 오차를 우선 학습한 신경망 한 번 | 5.86 µs | 6.21 µs |
-| 같은 신경망 + 검증 + fallback | 6.78 µs | 10.26 µs |
-| 채택 / 전체 | 128 / 128 | 109 / 128 |
-| 기준을 초과한 채택 / 채택 | 0 / 128 | 8 / 109 |
-| 최종 결과가 기준을 통과한 수 | 128 / 128 | 120 / 128 |
-| 현재 유동장을 그대로 반환해도 기준을 통과하는 수 | 35 / 128 | 7 / 128 |
+| Eight Godunov steps with the standard Newton stopping criterion | 40.69 µs | 43.97 µs |
+| One neural prediction, trained with priority on large errors | 5.86 µs | 6.21 µs |
+| Same network with guard and fallback | 6.78 µs | 10.26 µs |
+| Accepted / total | 128 / 128 | 109 / 128 |
+| Accepted above tolerance / all accepted | 0 / 128 | 8 / 109 |
+| Final outputs within tolerance | 128 / 128 | 120 / 128 |
+| Inputs already within tolerance if returned unchanged | 35 / 128 | 7 / 128 |
 
-별도로 댐 붕괴는 해석적 셀 평균, 나머지는 동일한 초기 셀 평균을 4배 세밀한 격자에 복사해 진행한 뒤 다시 평균한 Godunov 해와 비교했다. 각 입력 집합에서 수심과 유량 양쪽의 평균 절대오차가 모두 엄격한 Godunov의 1.05배 이하여야 동등 정확도 후보로 인정했다. 그 조건을 만족한 가장 빠른 방법은 일반 입력의 Rusanov(6.03 µs), 분포 변경 입력의 HLLE(9.40 µs)였다. 검증형 신경망의 유량 오차는 각각 0.00962, 0.02357 m²/s로 목표 0.00843, 0.01547 m²/s를 넘었다. 이 비교에서 신경망은 동등 정확도 가속을 달성하지 못했다. 한 블록의 댐 붕괴에서 신경망+검증의 평균 충격파 위치 오차는 각각 0.098셀, 0.214셀이었다. [방법별 시간·수심·유량·파면 오차](benchmark.json)
+An independent accuracy check used analytical cell averages for dam breaks. For other cases, the reference copied the same initial cell averages onto a four-times-finer grid, advanced them with Godunov, and averaged the solution back onto the coarse grid. To qualify as accuracy-matched on a given input set, a method's depth and discharge MAEs both had to be at most 1.05 times the corresponding MAE of strict Godunov. The fastest qualifying methods were Rusanov for in-distribution inputs (6.03 µs) and HLLE for shifted inputs (9.40 µs). The guarded network's discharge MAEs were 0.00962 and 0.02357 m²/s, above the respective targets of 0.00843 and 0.01547 m²/s, so it did not achieve a speedup at matched accuracy. For one-block dam breaks, its mean shock-position errors were 0.098 and 0.214 cells, respectively. [Timings and errors in depth, discharge, and wave position](benchmark.json)
 
-기본 허용오차에서 학습·보정 사례들이 모두 통과한 것을 보고, 보조 실험에는 각각 10배 더 엄격한 기준(0.001 m 및 0.004 m²/s)을 정했다. 같은 가중치로 보정 데이터에서만 점수 임계값을 다시 골랐다. 일반 입력에서 38/128개를 채택했고 모두 허용 범위였다. 변경된 분포에서는 5/128개를 채택했고 1개가 두 오차 기준을 넘었다. 일반 입력의 검증형 시간은 27.60 µs, 변경된 분포에서는 65.43 µs였다. 같은 측정에서 일반적인 8스텝에 비해 속도를 절약하는지는 입력 분포와 허용오차에 따라 달라졌다. [더 엄격한 기준](strict.json)
+After all training and calibration cases passed at the default tolerances, a second experiment tightened both limits tenfold, to 0.001 m and 0.004 m²/s. The weights stayed fixed, and the score threshold was recalibrated using only the calibration data. The guard accepted 38/128 in-distribution cases, all within tolerance. It accepted 5/128 shifted cases, one of which exceeded both error limits. The guarded method took 27.60 µs per in-distribution field and 65.43 µs per shifted field. Whether it saved time over eight standard steps depended on both the input distribution and the tolerance. [Tighter-tolerance results](strict.json)
 
-## 64스텝 연속 실행
+## 64-step rollouts
 
-평가 집합별 48개 유동장을 8블록 동안 이어서 풀었다. 각 방법은 직전 블록에서 자신이 계산한 값을 다음 입력으로 사용했다. 최종 오차는 처음 주어진 유동장에서 출발한 기준 궤적과 비교했다. 각 채택의 국소 오차는 해당 시점에 검증기에 들어온 유동장에서 기준 솔버를 다시 실행해 따로 측정했다. 이 사후 검사는 실행시간에 들어가지 않는다.
+Each method advanced 48 initial fields from each evaluation set through eight consecutive blocks, using its own output as the input to the next block. For each trajectory, the endpoint error was measured against a reference trajectory starting from the same initial field. To measure the local error of each accepted block, the reference solver was also run from the field that the guard received at the start of that block. The reported runtimes exclude these retrospective checks.
 
-| 8블록 결과 | 일반 입력 | 분포를 바꾼 입력 |
+| Eight-block outcome | In-distribution | Shifted |
 | --- | ---: | ---: |
-| 검증 없는 신경망으로 양의 수심을 유지한 궤적 | 48 / 48 | 33 / 48 |
-| 검증과 fallback으로 완주한 궤적 | 48 / 48 | 48 / 48 |
-| 기준을 넘긴 채택 / 전체 채택 | 24 / 315 | 64 / 263 |
-| 검증형 끝상태 수심 평균오차, 4배 격자 기준 | 0.00713 m | 0.01135 m |
-| 검증형 끝상태 유량 평균오차, 4배 격자 기준 | 0.03745 m²/s | 0.06352 m²/s |
+| Unguarded neural trajectories that maintained positive depth | 48 / 48 | 33 / 48 |
+| Trajectories completed with the guard and fallback | 48 / 48 | 48 / 48 |
+| Accepted blocks exceeding tolerance / all accepted blocks | 24 / 315 | 64 / 263 |
+| Guarded endpoint depth MAE against the 4× finer grid | 0.00713 m | 0.01135 m |
+| Guarded endpoint discharge MAE against the 4× finer grid | 0.03745 m²/s | 0.06352 m²/s |
 
-관측한 15건의 음수 수심 실패를 검증과 fallback으로 모두 막았다. 일반 입력에서도 한 블록 평가 때 관찰되지 않았던 허용오차 초과가 반복 예측 도중에 나타났다. 한 하드웨어와 하나의 초기 학습 시드에서 측정한 결과이며 이 장기 실험의 48개씩은 한 블록 평가 집합의 부분집합이다. [블록별 결과](trajectory.json)
+The guard and fallback prevented all 15 observed negative-depth failures. Even for in-distribution inputs, repeated predictions produced above-tolerance errors that the single-block evaluation had missed. These results come from one hardware platform and one initial training seed. The 48 fields in each rollout set were drawn from the corresponding single-block evaluation set. [Block-level results](trajectory.json)
 
-8블록을 연속으로 처리한 실제 시간은 검증형 신경망이 일반·변경 분포에서 각각 360.07·444.26 µs였다. 같은 궤적에서 보통의 Newton과 CFL에 맞춘 Godunov는 217.23·267.31 µs, CFL에 맞춘 HLLE는 71.14·86.25 µs였다. 한 블록에서 얻은 가속 배수를 긴 궤적에 적용하면 이 차이를 놓치게 된다. [64스텝 전체 시간](trajectory_timing.json)
+Over all eight blocks, the guarded neural solver took 360.07 µs in-distribution and 444.26 µs on shifted inputs. On the same trajectories, Godunov with the standard Newton stopping criterion and a CFL-based time step took 217.23 and 267.31 µs, respectively. CFL-based HLLE took 71.14 and 86.25 µs. Extrapolating the single-block speedup would miss this change in relative performance. [End-to-end 64-step timings](trajectory_timing.json)
 
-![4 m와 1 m 댐 붕괴의 64스텝 뒤 수심과 유량](dam_break.png)
+![Depth and discharge after 64 steps for a dam break with initial depths of 4 m and 1 m](dam_break.png)
 
-## 신경망이 계산한 중간 상태를 이용한 재학습
+## Retraining on states visited by the neural solver
 
-첫 실험에서 예상하지 못한 오차가 모델을 여러 번 이어 쓸 때 나타났다. 후속 실험에서는 학습 전용 초기장 128개에서 출발해 첫 모델을 최대 8블록 실행하고, 매번 **모델 자신이 도달한 상태**에서 고전 솔버를 8스텝 실행해 다음 블록의 정답을 만들었다. 정답을 얻은 중간 상태 1,023개 중 103개는 실제로 첫 모델의 기본 허용오차를 넘었다. 중간 상태 하나는 기준 솔버의 CFL 조건을 위반해 정답을 만들 수 없었다. 두 모델 모두 첫 모델과 동일한 가중치에서 출발해 96개 상태, 같은 횟수로 학습했다. 무작위 추출은 실제 실패 6개, 어려운 상태 우선 추출은 실제 실패 55개를 포함했다.
+Repeated predictions in the first experiment exposed errors that the single-block evaluation had not exposed. In the follow-up, the original model advanced 128 training-only initial fields for up to eight blocks. At each block, the classical solver took eight steps from **the state reached by the model itself** to produce a target for the next prediction. Of the 1,023 intermediate states with reference targets, 103 produced errors above the original model's default tolerance. One additional state violated the reference solver's CFL condition and could not be labeled. Both replay models started from the original weights and trained on 96 states for the same number of updates. Uniform replay sampled six states where the original model exceeded tolerance. Prioritized replay sampled 55 such states.
 
-가중치를 고정한 후 앞선 평가에서 쓰지 않은 ID 256–287을 각 분포에서 시험했다. 검증기를 붙이지 않고 64스텝을 진행했을 때, 끝상태의 수심·유량이 모두 같은 격자의 Godunov 궤적과 기본 허용오차 이내였던 수를 아래에 표시한다. 음수 수심으로 중단한 경우도 분모에 포함했다.
+After freezing the weights, the models were tested on IDs 256–287 in each distribution, which had been excluded from the earlier evaluation. The first two rows count unguarded 64-step trajectories whose endpoint depth and discharge both matched the same-grid Godunov trajectory within the default tolerances. The denominator includes runs that stopped at a negative depth.
 
-| 기본 허용오차 이내 / 32개 궤적 | 재학습 전 | 중간 상태 무작위 재학습 | 어려운 중간 상태 우선 재학습 |
+| Outcome out of 32 trajectories | Before retraining | Uniform replay | Prioritized replay |
 | --- | ---: | ---: | ---: |
-| 일반 입력 | 18 | 32 | 32 |
-| 분포 변경 입력 | 4 | 15 | 15 |
-| 분포 변경 입력에서 양의 수심으로 완주 | 23 | 30 | 27 |
+| In-distribution endpoints within tolerance | 18 | 32 | 32 |
+| Shifted endpoints within tolerance | 4 | 15 | 15 |
+| Shifted trajectories completed with positive depth | 23 | 30 | 27 |
 
-이 비교에서 개선을 설명하는 요인은 실제 실행 중 방문하는 상태를 학습에 포함한 것이다. 어려운 상태를 따로 고르는 정책이 무작위 재학습보다 일관되게 더 우수하다는 증거는 얻지 못했다. [재학습 결과와 실패 기록](replay.json) · [실험 코드](../../shallow_water/macro8_rollout_replay.py)
+Both replay methods improved endpoint accuracy by training on states visited during rollout. Prioritizing difficult states showed no consistent advantage over uniform replay in this comparison. [Retraining results and failure records](replay.json) · [Experiment code](../../shallow_water/macro8_rollout_replay.py)
 
-## 재학습한 모델의 최종 확인
+## Held-out evaluation of the retrained models
 
-실제 사용 기본값은 방문 상태를 무작위로 재학습한 모델과 검증기다. 이 모델을 먼저 정하고, 학습·모델 선택에 사용하지 않은 새 유동장(ID 320–383, 각 분포 64개)에서 확인했다. 임계값은 독립 보정 집합만 사용해 가중치별로 다시 정했다. 첫 모델, 무작위 재학습, 어려운 상태 우선 재학습의 추론 구조와 C 코드가 같으며, 가중치만 교체한다.
+The default solver uses the uniform-replay model with the guard. It was selected before evaluation on fresh fields that had been held out of both training and model selection (IDs 320–383, 64 per distribution). Each set of weights received its own guard threshold, fitted on the independent calibration set. The original, uniform-replay, and prioritized-replay models share the same inference architecture and C code. Only the weights change.
 
-| 8스텝 구간 한 번, 기본 재학습 모델 | 일반 입력 | 분포 변경 입력 |
+| One eight-step block, default replay model | In-distribution | Shifted |
 | --- | ---: | ---: |
-| 보통의 Newton을 쓰는 Godunov 8스텝 | 44.77 µs | 46.21 µs |
-| 신경망 + 검증 + fallback | 6.95 µs | 9.38 µs |
-| 채택 / 재계산 | 64 / 0 | 57 / 7 |
-| 기준을 넘긴 채택 / 전체 채택 | 0 / 64 | 2 / 57 |
-| 독립 기준해와의 동등 정확도를 만족한 최단 시간 | 6.21 µs, Rusanov | 10.00 µs, HLLE |
+| Eight Godunov steps with the standard Newton stopping criterion | 44.77 µs | 46.21 µs |
+| Neural prediction, guard, and fallback | 6.95 µs | 9.38 µs |
+| Blocks accepted / recomputed | 64 / 0 | 57 / 7 |
+| Accepted blocks exceeding tolerance / all accepted blocks | 0 / 64 | 2 / 57 |
+| Fastest method meeting the matched-accuracy target against the independent reference | 6.21 µs, Rusanov | 10.00 µs, HLLE |
 
-분포 변경 입력에서 신경망은 HLLE보다 시간이 짧았지만 독립 기준해 대비 평균 유량 오차가 0.02066 m²/s로 목표 0.01338 m²/s를 넘었다. 일반 입력에서도 유량 오차가 0.00945 m²/s로 목표 0.00880 m²/s를 넘었다. 1차 Godunov의 동작을 빠르게 모사하는 성능과 PDE 해를 같은 정확도로 빠르게 구하는 성능을 구분할 수 있는 결과다. [최종 단일 블록 평가](replay_evaluation.json) · [고정한 검증 임계값](replay_guard.json)
+On shifted inputs the guarded neural solver was faster than HLLE, but its mean discharge error against the independent reference was 0.02066 m²/s, above the target of 0.01338 m²/s. Its in-distribution discharge error of 0.00945 m²/s also exceeded the target of 0.00880 m²/s. The solver emulated first-order Godunov quickly. These results did not establish a speedup at matched accuracy against the independent PDE reference. [Held-out single-block evaluation](replay_evaluation.json) · [Frozen guard thresholds](replay_guard.json)
 
-같은 새 유동장 중 각 32개(ID 320–351)를 연속 8블록 계산하고, 매 블록의 입력 상태에서 별도로 정답을 계산해 잘못된 채택을 집계했다. 표의 비율은 **허용오차 초과 채택 / 전체 채택**이다. 64스텝 시간에는 거절 후 재계산을 포함했다.
+For each distribution, 32 of the same fresh fields (IDs 320–351) were advanced through eight consecutive blocks. Each block received a separate reference solution from its own input state to count incorrect acceptances. The ratios below give **accepted blocks exceeding tolerance / all accepted blocks**. The 64-step timing includes recomputation after rejection.
 
-| 64스텝 방법 | 일반 입력의 잘못된 채택 | 분포 변경 입력의 잘못된 채택 | 분포 변경 입력의 시간 | 끝상태 수심·유량 MAE, 4배 격자 기준 |
+| 64-step method | Incorrect acceptances, in-distribution | Incorrect acceptances, shifted | Runtime, shifted | Endpoint depth and discharge MAE against the 4× finer grid, shifted |
 | --- | ---: | ---: | ---: | --- |
-| 첫 모델 + 검증 | 22 / 208 | 39 / 181 | 443.1 µs | 0.01167 m, 0.06483 m²/s |
-| 방문 상태 무작위 재학습 + 검증 | 0 / 213 | 19 / 203 | 382.3 µs | 0.01006 m, 0.05076 m²/s |
-| 어려운 방문 상태 우선 재학습 + 검증 | 0 / 214 | 12 / 205 | 393.2 µs | 0.01048 m, 0.04836 m²/s |
-| CFL에 맞춘 HLLE | 해당 없음 | 해당 없음 | 89.6 µs | 0.00580 m, 0.02268 m²/s |
+| Original model with guard | 22 / 208 | 39 / 181 | 443.1 µs | 0.01167 m, 0.06483 m²/s |
+| Uniform replay with guard | 0 / 213 | 19 / 203 | 382.3 µs | 0.01006 m, 0.05076 m²/s |
+| Prioritized replay with guard | 0 / 214 | 12 / 205 | 393.2 µs | 0.01048 m, 0.04836 m²/s |
+| CFL-based HLLE | N/A | N/A | 89.6 µs | 0.00580 m, 0.02268 m²/s |
 
-검증형 모델 세 가지 모두 64개 궤적을 끝까지 계산했다. 분포를 바꾼 이 확인 집합에서 어려운 상태를 우선한 방법은 잘못된 채택 비율이 가장 낮았고, 무작위 재학습은 신경망 방법 중 가장 빨랐다. 속도와 정확도 양쪽에서 HLLE가 앞섰다. 표의 케이스 수는 확률적 보증이 아니며 각 궤적 안의 채택들은 서로 의존한다. [최종 64스텝 평가](replay_trajectory.json)
+All three guarded models completed all 64 trajectories. On the shifted evaluation set, prioritized replay had the lowest fraction of incorrect acceptances, while uniform replay was the fastest neural method. HLLE was faster and more accurate than all three. The observed counts provide no probabilistic guarantee, and acceptances within each trajectory are dependent. [Held-out 64-step evaluation](replay_trajectory.json)
 
-![방문 상태를 재학습한 후 동일한 4 m와 1 m 댐 붕괴의 64스텝 뒤 결과](dam_break_retrained.png)
+![Depth and discharge after 64 steps for the same 4 m and 1 m dam break following retraining on visited states](dam_break_retrained.png)
 
-## 학습 분포의 댐에서 공간 분할 평가
+## Spatial coupling for dam breaks drawn from the training distribution
 
-다음 명령은 학습 때와 같은 단일 댐 생성 규칙으로 고정 스텝 Godunov, 신경망 단독, 공간 분할 솔버를 비교한다. 세 방법 모두 동일한 256셀에서 64스텝 상당의 시간까지 진행하고 해석해의 셀 평균으로 채점한다.
+The following command compares fixed-step Godunov, the neural solver alone, and the spatially coupled solver. It uses the same single-dam sampling rule as training. All three methods advance the same 256-cell grid to the time reached after 64 reference steps. Each prediction is compared with cell averages of the analytical solution.
 
 ```bash
 python -m shallow_water.macro8_spatial_dam
 ```
 
-기존 16건은 test-000321부터 test-000381까지의 댐 ID이고, 새 128건은 test-000385부터 test-000893까지다(간격 4). 표본은 기존 test 시드와 생성기를 그대로 사용한다. 얕은 쪽 수심은 0.65–1.45 m, 수심비는 1.25–2.90, 양쪽에 공통인 초기 유속은 −0.70–0.70 m/s이다. 깊은 쪽은 좌우 등확률이고 수문 위치는 0.25–0.75 m 사이의 격자 경계에서 뽑는다. 별도 학습이나 평가 사례에 따른 모델 선택은 없다.
+The original 16 dam cases have IDs from `test-000321` through `test-000381`, and the 128 new cases run from `test-000385` through `test-000893`, both in increments of four. Both sets use the original test seed and generator. The shallow-side depth ranges from 0.65 to 1.45 m, the deep-to-shallow depth ratio from 1.25 to 2.90, and the initial velocity, common to both sides, from −0.70 to 0.70 m/s. The deeper water is equally likely to lie on either side of the gate. The generator places the gate at a cell face between 0.25 and 0.75 m. All cases use the same pretrained model with no additional training.
 
-공간 분할은 최초 수문 위치를 계속 사용한다. 매 블록 깊은 쪽에 기본 재학습 신경망을, 얕은 쪽에 Godunov를 적용하고, 접합면에서는 Godunov의 8스텝 전달량을 양쪽 셀에 동일하게 적용한다. 두 방법은 접합면 너머 8개 셀을 읽는다. 전역 예측 검사와 fallback은 사용하지 않는다. 방법별 실패는 최초 실패 블록과 상태 코드로 기록한다.
+The coupling interface stays at the initial gate position. In each block, the spatially coupled solver uses the neural model trained with uniform replay on the deep side and Godunov on the shallow side. The two cells adjoining the interface share the same flux integrated over eight Godunov steps. Each solver reads eight cells across the interface. The coupled run uses neither the whole-field guard nor fallback. If a method fails, the program records the first failed block and its status code.
 
-새 128건에서 세 방법이 모두 완주했다. Godunov의 평균 수심·유량 MAE는 각각 0.00768 m와 0.03130 m²/s였고, 공간 분할은 0.00731 m와 0.03012 m²/s였다. 수심만을 기준으로 공간 분할이 더 정확했던 사례는 62건, 유량 기준으로는 52건, 두 조건을 동시에 만족한 사례는 51건이었다. 최대 유량 크기와 충격파 위치의 평균 오차는 이 집합에서 Godunov가 더 작았다.
+All three methods completed all 128 new cases. Averaged over cases, Godunov's depth and discharge MAEs were 0.00768 m and 0.03130 m²/s, respectively. The corresponding values for the spatially coupled solver were 0.00731 m and 0.03012 m²/s. The coupled solver had lower depth MAE in 62 cases, lower discharge MAE in 52, and lower MAE in both variables in 51. Godunov had smaller mean errors in peak discharge magnitude and shock position on this set.
 
-콘솔은 집합별 완주 수, MAE, 충격파 위치 오차(셀), 최대 유량 크기 오차(m²/s), 실행시간을 출력한다. MAE 감소율과 승수는 두 방법이 모두 완주한 사례에서 계산한다. 시간은 최초 1회 예열 후 전체 64스텝 네이티브 호출을 반복 측정해 사례별 중앙값을 평균한다. Godunov는 기준 커널(mode 6, 중간 수심 허용오차 1e−8 m)이다. `--cases`는 새 사례 수, `--repeats`는 타이밍 반복 수, `--out`은 결과 경로다. [사례별 입력·오차·시간과 집계](spatial_dam.json)
+For each set, the program prints the number of completed cases, MAE, shock-position error in cells, error in peak discharge magnitude in m²/s, and runtime. MAE reductions and counts of cases with lower error use cases completed by both methods. After one warmup, the benchmark times repeated native calls for the full 64-step trajectory and reports the mean of the per-case medians. The Godunov baseline uses the reference kernel (mode 6, intermediate-depth tolerance 1e−8 m). Use `--cases` to set the number of new cases, `--repeats` to set the number of timing repetitions, and `--out` to set the output path. [Per-case inputs, errors, timings, and summary statistics](spatial_dam.json)
 
-## 실행
+## Running the experiments
 
-저장소 루트에서 Python 3.12, NumPy, GCC가 필요하다. 그림 생성에만 Matplotlib을 사용한다. 첫 명령은 저장된 가중치와 임계값으로 실행한다. 입력을 주지 않으면 왼쪽 4 m, 오른쪽 1 m이고 물이 정지한 댐 붕괴로 시작한다.
+Run the commands from the repository root with Python 3.12, NumPy, and GCC. Generating plots also requires Matplotlib. The first command uses the saved weights and thresholds. With no input file, the solver starts from a dam break with water initially at rest, 4 m deep on the left and 1 m deep on the right.
 
 ```bash
 python -m shallow_water.macro8 --blocks 1
@@ -127,9 +127,9 @@ python -m shallow_water.macro8 --input state.npy --blocks 8 --out predicted.npy
 python -m unittest discover -s tests/shallow_water -v
 ```
 
-사용자 입력은 256행, 2열의 수치 배열이고 열 순서는 수심(m), 단위 폭당 유량(m²/s)이다. `--method neural`로 검증 없이 실행할 수 있고, `--method hlle`로 같은 시간까지 고전 방법을 실행할 수 있다. 명령행 프로그램은 실행 시 네이티브 코드를 컴파일한다. 위 실행시간은 이미 빌드된 커널을 사용한 시간이며 Python 시작, 컴파일, 학습, 사후 정답 계산을 제외한다. 프로그램에서 여러 유동장을 처리할 때는 `build_replay_native`로 한 번 로드한 라이브러리를 재사용할 수 있다. [실행 인터페이스](../../shallow_water/macro8.py) · [배포용 가중치 로더](../../shallow_water/macro8_replay_native.py)
+An input file contains a numeric array with 256 rows and two columns, depth (m) followed by discharge per unit width (m²/s). Use `--method neural` to run the neural solver without the guard, or `--method hlle` to run the classical HLLE solver to the same physical time. The command-line program compiles the native code at startup. The timings above cover the compiled kernels and exclude Python startup, compilation, training, and subsequent reference-solution calculations. When processing several fields in one program, load the library once with `build_replay_native` and reuse it. [Command-line interface](../../shallow_water/macro8.py) · [Loader for the released weights](../../shallow_water/macro8_replay_native.py)
 
-학습부터 재현하려면 아래 순서를 사용한다. 각 명령은 해당 실험의 결과를 다시 쓴다.
+To reproduce the experiments from training onward, run the commands in the order below. Each command overwrites the results for its experiment.
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
